@@ -1,0 +1,32 @@
+# ==============================================================================
+# Terraform Variables Example
+# ==============================================================================
+
+aws_region                    = "us-east-1"
+aws_profile                   = "default"
+app_name                      = "flask-app"
+environment                   = "production"
+
+# カスタムドメイン (空の場合は CloudFront デフォルトドメイン)
+domain_name                   = ""
+enable_custom_domain          = false
+
+# 認証・セキュリティ
+enable_cognito                = true
+enable_waf                    = true
+
+# レポーティング・Slack 通知
+slack_webhook_url             = ""
+slack_debug_mode              = true
+usd_jpy_rate                  = 160.0
+
+# CI/CD 連携
+github_repo                   = ""
+github_branch                 = "main"
+forgejo_repo                  = ""
+rolesanywhere_client_cn       = "forgejo-runner.example.com"
+rolesanywhere_ca_validity_days = 30
+
+# Lambda 固有設定
+lambda_memory_size            = 512
+lambda_timeout                = 30

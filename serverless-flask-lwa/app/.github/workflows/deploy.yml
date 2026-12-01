@@ -1,0 +1,140 @@
+name: Deploy to AWS Lambda (LWA) & Sync Static Assets
+
+on:
+  push:
+    tags:
+      - 'v*'
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION }}
+  ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY }}
+  LAMBDA_FUNCTION_NAME: ${{ vars.LAMBDA_FUNCTION_NAME }}
+  STATIC_BUCKET_NAME: ${{ vars.STATIC_BUCKET_NAME }}
+  CLOUDFRONT_DIST_ID: ${{ vars.CLOUDFRONT_DIST_ID }}
+  AWS_OIDC_ROLE_ARN: ${{ vars.AWS_OIDC_ROLE_ARN }}
+
+jobs:
+  audit_and_test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Test Build (linux/arm64)
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          platforms: linux/arm64
+          load: true
+          tags: ${{ env.ECR_REPOSITORY }}:test
+
+      - name: Run Trivy Vulnerability Scanner
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: ${{ env.ECR_REPOSITORY }}:test
+          format: table
+          exit-code: 0
+          ignore-unfixed: true
+          severity: 'CRITICAL,HIGH'
+
+  deploy_production:
+    needs: audit_and_test
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate Required Environment Variables
+        run: |
+          echo "===> Checking required environment variables..."
+          MISSING=0
+          for var in AWS_OIDC_ROLE_ARN AWS_REGION ECR_REPOSITORY LAMBDA_FUNCTION_NAME STATIC_BUCKET_NAME CLOUDFRONT_DIST_ID; do
+            if [ -z "${!var}" ]; then
+              echo "::error::Required variable $var is not set in GitHub Variables."
+              MISSING=1
+            else
+              echo "  ✅ $var is set"
+            fi
+          done
+          if [ "$MISSING" -ne 0 ]; then
+            echo "❌ Missing required environment variables. Please configure them via 'make setup-github-vars'."
+            exit 1
+          fi
+
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Inject Build Info
+        run: |
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          BUILD_TIME="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+          cat <<EOF > build_info.json
+          {
+            "ci_platform": "GitHub Actions",
+            "git_commit": "${SHORT_SHA}",
+            "git_branch": "${GITHUB_REF_NAME}",
+            "deployed_at": "${BUILD_TIME}",
+            "deploy_method": "OIDC Keyless AssumeRole (ECR Container)"
+          }
+          EOF
+
+      - name: Configure AWS Credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.AWS_OIDC_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and Push Container Image (linux/arm64)
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          platforms: linux/arm64
+          provenance: false
+          push: true
+          tags: |
+            ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ github.sha }}
+            ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:latest
+
+      - name: Update Lambda Function Code
+        run: |
+          echo "===> Updating Lambda Function: ${{ env.LAMBDA_FUNCTION_NAME }}"
+          aws lambda update-function-code \
+            --function-name ${{ env.LAMBDA_FUNCTION_NAME }} \
+            --image-uri ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ github.sha }} \
+            --region ${{ env.AWS_REGION }}
+          aws lambda wait function-updated \
+            --function-name ${{ env.LAMBDA_FUNCTION_NAME }} \
+            --region ${{ env.AWS_REGION }}
+          echo "🎉 Lambda function updated successfully"
+
+      - name: Sync Static Assets to S3 & Invalidate CloudFront
+        run: |
+          echo "===> Syncing static assets and exception files to S3..."
+          aws s3 sync ./static_assets/ s3://${{ env.STATIC_BUCKET_NAME }}/ --delete --region ${{ env.AWS_REGION }}
+          echo "===> Creating CloudFront cache invalidation..."
+          aws cloudfront create-invalidation \
+            --distribution-id ${{ env.CLOUDFRONT_DIST_ID }} \
+            --paths "/static/*" "/robots.txt" "/favicon.ico" "/sitemap.xml" \
+            --region ${{ env.AWS_REGION }}
+          echo "🎉 Static assets synchronized successfully"

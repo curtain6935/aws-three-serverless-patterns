@@ -1,0 +1,188 @@
+name: Forgejo Deploy to ECS Fargate via Roles Anywhere
+
+on:
+  push:
+    tags:
+      - 'v*'
+    branches:
+      - main
+  workflow_dispatch:
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION }}
+  ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY }}
+  ECS_CLUSTER_NAME: ${{ vars.ECS_CLUSTER_NAME }}
+  ECS_SERVICE_NAME: ${{ vars.ECS_SERVICE_NAME }}
+  STATIC_BUCKET_NAME: ${{ vars.STATIC_BUCKET_NAME }}
+  DOCKER_HOST: tcp://localhost:2375
+
+jobs:
+  audit_and_test:
+    runs-on: docker
+    container:
+      image: docker:git
+    steps:
+      - name: Install Node.js for Actions Compatibility
+        run: apk add --no-cache nodejs
+
+      - name: Checkout Code
+        uses: actions/checkout@v3
+
+      - name: Install Buildx & QEMU
+        run: |
+          apk add --no-cache curl bash jq
+          docker run --privileged --rm tonistiigi/binfmt --install arm64 || true
+          docker buildx create --name builder --use || true
+
+      - name: Build Container (linux/arm64)
+        run: |
+          docker buildx build --provenance=false --platform linux/arm64 -t ${{ env.ECR_REPOSITORY }}:test . --load
+
+      - name: Run Trivy Vulnerability Scan
+        run: |
+          curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sh -s -- -b /usr/local/bin || true
+          if command -v trivy >/dev/null 2>&1; then
+            trivy image \
+              --severity HIGH,CRITICAL \
+              --ignore-unfixed \
+              --exit-code 0 \
+              ${{ env.ECR_REPOSITORY }}:test
+          fi
+
+  deploy_production:
+    needs: audit_and_test
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: docker
+    container:
+      image: docker:git
+    steps:
+      - name: Validate Required Variables & Install System Tools
+        run: |
+          echo "===> Checking required environment variables..."
+          test -n "${{ env.AWS_REGION }}" || { echo "::error::AWS_REGION is not set"; exit 1; }
+          test -n "${{ env.ECR_REPOSITORY }}" || { echo "::error::ECR_REPOSITORY is not set"; exit 1; }
+          test -n "${{ env.ECS_CLUSTER_NAME }}" || { echo "::error::ECS_CLUSTER_NAME is not set"; exit 1; }
+          test -n "${{ env.ECS_SERVICE_NAME }}" || { echo "::error::ECS_SERVICE_NAME is not set"; exit 1; }
+          test -n "${{ env.STATIC_BUCKET_NAME }}" || { echo "::error::STATIC_BUCKET_NAME is not set"; exit 1; }
+          echo "  ✅ All required variables are set"
+          echo "===> Installing Node.js & AWS CLI & Tools..."
+          apk add --no-cache nodejs aws-cli curl bash gcompat libc6-compat jq
+
+      - name: Checkout Code
+        uses: actions/checkout@v3
+
+      - name: Inject Build Info
+        run: |
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          BUILD_TIME="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+          cat <<EOF > build_info.json
+          {
+            "ci_platform": "Forgejo Actions",
+            "git_commit": "${SHORT_SHA}",
+            "git_branch": "${GITHUB_REF_NAME}",
+            "deployed_at": "${BUILD_TIME}",
+            "deploy_method": "IAM Roles Anywhere X.509 (ECS Fargate)"
+          }
+          EOF
+
+      - name: Install AWS Signing Helper
+        run: |
+          ARCH=$(uname -m)
+          if [ "$ARCH" = "aarch64" ] || [ "$ARCH" = "arm64" ]; then
+            HELPER_ARCH="Aarch64"
+          else
+            HELPER_ARCH="X86_64"
+          fi
+          curl -sSL "https://rolesanywhere.amazonaws.com/releases/1.4.0/${HELPER_ARCH}/Linux/aws_signing_helper" -o /usr/local/bin/aws_signing_helper
+          chmod +x /usr/local/bin/aws_signing_helper
+
+      - name: Authenticate with AWS IAM Roles Anywhere
+        run: |
+          mkdir -p /tmp/creds
+          echo "${{ secrets.ROLES_ANYWHERE_CERT }}" | base64 -d > /tmp/creds/client.crt
+          echo "${{ secrets.ROLES_ANYWHERE_KEY }}" | base64 -d > /tmp/creds/client.key
+          chmod 600 /tmp/creds/client.*
+
+          ANCHOR_ARN=$(echo "${{ secrets.TRUST_ANCHOR_ARN }}" | tr -d '\r\n[:space:]')
+          PROFILE_ARN=$(echo "${{ secrets.PROFILE_ARN }}" | tr -d '\r\n[:space:]')
+          ROLE_ARN=$(echo "${{ secrets.ROLE_ARN }}" | tr -d '\r\n[:space:]')
+
+          echo "===> Trust Anchor ARN: $ANCHOR_ARN"
+          echo "===> Profile ARN: $PROFILE_ARN"
+          echo "===> Role ARN: $ROLE_ARN"
+
+          CRED_JSON=$(/usr/local/bin/aws_signing_helper credential-process \
+            --certificate /tmp/creds/client.crt \
+            --private-key /tmp/creds/client.key \
+            --trust-anchor-arn "$ANCHOR_ARN" \
+            --profile-arn "$PROFILE_ARN" \
+            --role-arn "$ROLE_ARN")
+          
+          rm -rf /tmp/creds
+
+          AWS_ACCESS_KEY_ID=$(echo "$CRED_JSON" | jq -r .AccessKeyId)
+          AWS_SECRET_ACCESS_KEY=$(echo "$CRED_JSON" | jq -r .SecretAccessKey)
+          AWS_SESSION_TOKEN=$(echo "$CRED_JSON" | jq -r .SessionToken)
+
+          if [ -z "$AWS_ACCESS_KEY_ID" ] || [ "$AWS_ACCESS_KEY_ID" = "null" ]; then
+            echo "❌ 一時クレデンシャルの取得に失敗しました: $CRED_JSON"
+            exit 1
+          fi
+
+          echo "AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID}" >> "$GITHUB_ENV"
+          echo "AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY}" >> "$GITHUB_ENV"
+          echo "AWS_SESSION_TOKEN=${AWS_SESSION_TOKEN}" >> "$GITHUB_ENV"
+          echo "AWS_DEFAULT_REGION=${{ env.AWS_REGION }}" >> "$GITHUB_ENV"
+          echo "✅ IAM Roles Anywhere 経由で一時クレデンシャルを取得完了 (キーレス)"
+
+      - name: Resolve ECR Registry & Login
+        run: |
+          AWS_ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+          ECR_REGISTRY="${AWS_ACCOUNT_ID}.dkr.ecr.${{ env.AWS_REGION }}.amazonaws.com"
+          echo "ECR_REGISTRY=${ECR_REGISTRY}" >> "$GITHUB_ENV"
+          echo "===> Logging in to Amazon ECR: ${ECR_REGISTRY}..."
+          aws ecr get-login-password --region ${{ env.AWS_REGION }} | \
+            docker login --username AWS --password-stdin "${ECR_REGISTRY}"
+
+      - name: Build and Push Container Image (linux/arm64)
+        run: |
+          docker run --privileged --rm tonistiigi/binfmt --install arm64 || true
+          docker buildx create --name builder --use || true
+          TAG="${GITHUB_SHA::7}"
+          docker buildx build \
+            --provenance=false \
+            --platform linux/arm64 \
+            -t "${{ env.ECR_REGISTRY }}/${{ env.ECR_REPOSITORY }}:${TAG}" \
+            -t "${{ env.ECR_REGISTRY }}/${{ env.ECR_REPOSITORY }}:latest" \
+            . --push
+          echo "✅ ECR への ARM64 イメージプッシュが完了しました！"
+
+      - name: Update ECS Service (Force New Deployment)
+        run: |
+          echo "===> Updating ECS Service: ${{ env.ECS_SERVICE_NAME }}..."
+          aws ecs update-service \
+            --cluster ${{ env.ECS_CLUSTER_NAME }} \
+            --service ${{ env.ECS_SERVICE_NAME }} \
+            --force-new-deployment \
+            --region ${{ env.AWS_REGION }}
+          echo "===> Waiting for ECS service to stabilize..."
+          aws ecs wait services-stable \
+            --cluster ${{ env.ECS_CLUSTER_NAME }} \
+            --services ${{ env.ECS_SERVICE_NAME }} \
+            --region ${{ env.AWS_REGION }}
+          echo "🎉 ECS service deployment completed successfully"
+
+      - name: Sync Static Assets to S3 & Invalidate CloudFront
+        run: |
+          echo "===> Syncing static assets to S3: ${{ env.STATIC_BUCKET_NAME }}..."
+          aws s3 sync ./static_assets/ "s3://${{ env.STATIC_BUCKET_NAME }}/" --delete --region ${{ env.AWS_REGION }}
+          
+          CF_DIST_ID=$(echo "${{ secrets.CLOUDFRONT_DIST_ID }}" | tr -d '\r\n[:space:]')
+          if [ -n "$CF_DIST_ID" ] && [ "$CF_DIST_ID" != "null" ]; then
+            echo "===> Creating CloudFront Invalidation for $CF_DIST_ID..."
+            aws cloudfront create-invalidation \
+              --distribution-id "$CF_DIST_ID" \
+              --paths "/static/*" "/robots.txt" "/favicon.ico" "/sitemap.xml" \
+              --region ${{ env.AWS_REGION }}
+          fi
+          echo "🎉 Static assets synchronized successfully"

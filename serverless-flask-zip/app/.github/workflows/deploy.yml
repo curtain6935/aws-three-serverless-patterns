@@ -1,0 +1,117 @@
+name: Deploy Zip to AWS Lambda & Sync Static Assets
+
+on:
+  push:
+    tags:
+      - 'v*'
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION }}
+  LAMBDA_FUNCTION_NAME: ${{ vars.LAMBDA_FUNCTION_NAME }}
+  STATIC_BUCKET_NAME: ${{ vars.STATIC_BUCKET_NAME }}
+  CLOUDFRONT_DIST_ID: ${{ vars.CLOUDFRONT_DIST_ID || secrets.CLOUDFRONT_DIST_ID }}
+  AWS_OIDC_ROLE_ARN: ${{ vars.AWS_OIDC_ROLE_ARN || secrets.AWS_OIDC_ROLE_ARN }}
+
+jobs:
+  audit_and_test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies & Test Syntax
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          python -m py_compile app.py lambda_handler.py
+
+  deploy_production:
+    needs: audit_and_test
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate Required Environment Variables
+        run: |
+          echo "===> Checking required environment variables..."
+          MISSING=0
+          for var in AWS_OIDC_ROLE_ARN AWS_REGION LAMBDA_FUNCTION_NAME STATIC_BUCKET_NAME CLOUDFRONT_DIST_ID; do
+            if [ -z "${!var}" ]; then
+              echo "::error::Required variable $var is not set in GitHub Variables/Secrets."
+              MISSING=1
+            else
+              echo "  ✅ $var is set"
+            fi
+          done
+          if [ "$MISSING" -ne 0 ]; then
+            echo "❌ Missing required environment variables. Please configure them via 'make setup-github-vars' or GitHub repository settings."
+            exit 1
+          fi
+
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Configure AWS Credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.AWS_OIDC_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Package Lambda Application Zip
+        run: |
+          mkdir -p build_pkg
+          pip install --no-cache-dir -r requirements.txt -t build_pkg/ --platform manylinux2014_aarch64 --only-binary=:all: || pip install --no-cache-dir -r requirements.txt -t build_pkg/
+          cp -r *.py templates build_pkg/
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          BUILD_TIME="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+          cat <<EOF > build_pkg/build_info.json
+          {
+            "ci_platform": "GitHub Actions",
+            "git_commit": "${SHORT_SHA}",
+            "git_branch": "${GITHUB_REF_NAME}",
+            "deployed_at": "${BUILD_TIME}",
+            "deploy_method": "OIDC Keyless AssumeRole"
+          }
+          EOF
+          cd build_pkg && zip -r -q ../app.zip .
+          cd .. && ls -lh app.zip
+
+      - name: Update Lambda Function Code
+        run: |
+          echo "===> Updating Lambda Function: ${{ env.LAMBDA_FUNCTION_NAME }}"
+          aws lambda update-function-code \
+            --function-name ${{ env.LAMBDA_FUNCTION_NAME }} \
+            --zip-file fileb://app.zip \
+            --region ${{ env.AWS_REGION }}
+          aws lambda wait function-updated \
+            --function-name ${{ env.LAMBDA_FUNCTION_NAME }} \
+            --region ${{ env.AWS_REGION }}
+          echo "🎉 Lambda function updated successfully"
+
+      - name: Sync Static Assets to S3 & Invalidate CloudFront
+        run: |
+          echo "===> Syncing static assets to S3: ${{ env.STATIC_BUCKET_NAME }}"
+          aws s3 sync ./static_assets/ s3://${{ env.STATIC_BUCKET_NAME }}/ --delete --region ${{ env.AWS_REGION }}
+          
+          echo "===> Creating CloudFront Invalidation..."
+          aws cloudfront create-invalidation \
+            --distribution-id ${{ env.CLOUDFRONT_DIST_ID }} \
+            --paths "/static/*" "/robots.txt" "/favicon.ico" "/sitemap.xml" \
+            --region ${{ env.AWS_REGION }}
+          echo "🎉 S3 static sync & cache invalidation completed"
